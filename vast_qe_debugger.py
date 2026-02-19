@@ -193,6 +193,59 @@ def read_driver_log_tail(lines=50):
         return ""
 
 
+def _diagnose_columns(conn, fqtn):
+    """
+    When SELECT * fails, test each column individually to identify which ones
+    cause errors. Returns (failing_columns, passing_columns, schema_fields) or
+    None if schema introspection fails.
+    """
+    try:
+        cursor = conn.cursor()
+        cursor.execute(f'SELECT * FROM {fqtn} LIMIT 0')
+        schema = cursor.fetch_arrow_table().schema
+    except Exception:
+        return None
+
+    fields = [(f.name, str(f.type)) for f in schema]
+    failing = []
+    passing = []
+
+    for col_name, col_type in fields:
+        try:
+            cursor = conn.cursor()
+            cursor.execute(f'SELECT "{col_name}" FROM {fqtn} LIMIT 1')
+            cursor.fetch_arrow_table()
+            passing.append((col_name, col_type))
+        except Exception:
+            failing.append((col_name, col_type))
+
+    return failing, passing, fields
+
+
+KNOWN_ISSUES = {
+    "timestamp_tz": {
+        "type_pattern": "timestamp",
+        "tz_required": True,
+        "jira": "ORION-288279",
+        "summary": "QueryEngine: Timestamp with timezone is not supported",
+        "fixed_in": "5.4.1",
+    },
+}
+
+
+def _check_known_issues(failing_columns):
+    """Check failing columns against known issues. Returns list of matched issues."""
+    matched = []
+    for col_name, col_type in failing_columns:
+        for issue_id, issue in KNOWN_ISSUES.items():
+            if issue["type_pattern"] in col_type:
+                if issue.get("tz_required") and "tz=" not in col_type:
+                    continue
+                if issue not in matched:
+                    matched.append(issue)
+    return matched
+
+
 def run_adbc_test(cfg, driver_path):
     """
     Attempt ADBC connection and query.
@@ -216,6 +269,7 @@ def run_adbc_test(cfg, driver_path):
     table = cfg["table_name"]
 
     query = f'SELECT * FROM "{bucket}/{schema}"."{table}" LIMIT 5'
+    fqtn = f'"{bucket}/{schema}"."{table}"'
     log.info("Running query: %s", query)
 
     try:
@@ -239,7 +293,48 @@ def run_adbc_test(cfg, driver_path):
             row_count = len(table_result)
             return True, f"Query returned {row_count} row(s):\n{result_str}", ""
     except Exception as exc:
-        return False, "", f"Query failed: {exc}"
+        error_msg = f"Query failed: {exc}"
+
+        # Diagnose which columns are causing the failure
+        try:
+            diag_conn = adbc_driver_manager.dbapi.connect(
+                driver=driver_path,
+                db_kwargs={
+                    "vast.db.endpoint": endpoint,
+                    "vast.db.access_key": access_key,
+                    "vast.db.secret_key": secret_key,
+                },
+            )
+            with diag_conn:
+                result = _diagnose_columns(diag_conn, fqtn)
+                if result:
+                    failing, passing, fields = result
+                    if failing:
+                        error_msg += "\n\n--- Column Diagnosis ---"
+                        error_msg += f"\nTable has {len(fields)} columns. Tested each individually:"
+                        error_msg += f"\n  Passing: {len(passing)}, Failing: {len(failing)}"
+                        for col_name, col_type in failing:
+                            error_msg += f"\n  FAIL: {col_name} ({col_type})"
+                        known = _check_known_issues(failing)
+                        if known:
+                            error_msg += "\n\n--- Known Issues Matched ---"
+                            for issue in known:
+                                error_msg += (
+                                    f"\n  {issue['jira']}: {issue['summary']}"
+                                    f"\n  Fixed in: {issue['fixed_in']}"
+                                )
+                                failing_names = [c for c, t in failing if issue["type_pattern"] in t]
+                                error_msg += f"\n  Affected columns: {', '.join(failing_names)}"
+                                working_names = [c for c, _ in passing]
+                                if working_names:
+                                    error_msg += (
+                                        f"\n  Workaround: exclude timestamp columns from SELECT, e.g.:"
+                                        f"\n  SELECT {', '.join(working_names)} FROM {fqtn} LIMIT 5"
+                                    )
+        except Exception:
+            pass  # Column diagnosis is best-effort
+
+        return False, "", error_msg
 
 
 # ---------------------------------------------------------------------------
