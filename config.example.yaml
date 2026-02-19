@@ -1,0 +1,27 @@
+adbc:
+  # VAST query engine endpoint (e.g., http://172.200.202.40 or http://172.200.203.213:80)
+  vastqe_endpoint:
+
+  # AWS-compatible credentials for VAST S3 access
+  aws_access_key_id:
+  aws_secret_access_key:
+
+  # Target bucket, schema, and table
+  bucket_name:
+  schema_name:
+  table_name:
+
+  # Path to ADBC driver shared library (optional - auto-detected or downloaded)
+  vast_adbc_driver_path:
+
+  # ADBC driver log level: DEBUG, TRACE, INFO (optional)
+  rust_log:
+
+vastpy:
+  # VAST Management Server address (hostname or IP)
+  vms_address:
+
+  # Authentication: username/password OR token (token preferred for VAST 5.3+)
+  vms_user:
+  vms_password:
+  vms_token:

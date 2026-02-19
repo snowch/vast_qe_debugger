@@ -1,0 +1,4 @@
+adbc-driver-manager
+pyarrow
+pyyaml
+vastpy
